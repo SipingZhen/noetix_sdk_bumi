@@ -31,7 +31,6 @@ namespace
 {
 constexpr int kNumJoints = bumi_policy::kJointCount;
 constexpr double kFallGravityZ = -0.3;
-constexpr double kDanceTiltGuard = -0.5;
 // constexpr double kDanceTargetStep = 0.012;
 constexpr int kStandFrames = 1000;
 constexpr auto kStatusTimeout = std::chrono::milliseconds(150);
@@ -1059,15 +1058,8 @@ namespace dance
             if (!stateOk)
                 throw std::runtime_error("stale/invalid hardware state");
 
-            if (propri_.projectedGravity.z() >= kDanceTiltGuard)
-            {
-                std::cerr << "[DANCE TILT GUARD]"
-                          << " pitch=" << propri_.baseEulerXyz[1]
-                          << " roll=" << propri_.baseEulerXyz[0]
-                          << " gravity_z=" << propri_.projectedGravity.z()
-                          << std::endl;
-                throw std::runtime_error("tilt");
-            }
+            // 倾斜/跌倒保护只在 WALK（handleUserMode）中启用。
+            // PartyMimic 动作本身可能包含深蹲、跳跃等大幅度姿态，不做绝对倾斜保护。
 
             if (phase != Phase::PLAYING)
                 return;

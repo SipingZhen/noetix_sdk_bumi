@@ -26,9 +26,9 @@ python simulation/sim2sim.py --joystick --joystick-device /dev/input/js1
 
 部署和仿真使用同一份 PartyMimic 动作列表。按 `LB + Y` 请求播放当前动作；播放期间 `LB + Y` 不响应，按 `LB + X` 才会立即停止动作并切回 WALK。前进和转向摇杆的输入绝对值都不超过 `0.10` 时立即起播。摇杆未回中时，WALK 以零速指令继续运行。单按 `B` 顺序轮选；播放期间按 `B` 不会切换动作，需先停止动作。待播时按 `B` 会换掉当前选择。动作播完自动回到 WALK。
 
-默认顺序为 Trusting walk、原地待机、浇水、翻椅、起步走，然后回到 Trusting walk。动作数据和播放顺序存放在 [policy/partymimic/motions](../policy/partymimic/motions/playlist.yaml)。
+默认顺序为 `walk`、`flip_chair`、`walk_start`、`crouch`、`jump`，然后回到 `walk`。动作数据和播放顺序存放在 [policy/partymimic/motions](../policy/partymimic/motions/playlist.yaml)。
 
-PartyMimic 播放期间，机身坐标系的重力投影 Z 分量达到 `-0.5` 时会触发倾斜保护。
+倾斜/跌倒保护只在 WALK 策略中启用；PartyMimic 播放期间不做绝对倾斜保护，以允许深蹲、跳跃等大幅度动作。
 
 默认采用参考项目的 Xbox/AoLion 映射，`LB/X/Y/B/+/-` 的 Linux 按键编号为 `4/2/3/1/7/6`，左摇杆按下为 `9`。前进和转向分别采用反向的轴 `1` 和 `3`。用 `--joystick-debug` 查看物理编号，用 `--joystick-button-map` 覆盖按键映射（格式为 `逻辑编号=物理编号`）。逻辑编号 `2/5/6/7/9/10/11` 分别对应 `LB/X/Y/B/+/-/左摇杆按下`。
 
