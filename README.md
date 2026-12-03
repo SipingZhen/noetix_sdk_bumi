@@ -29,5 +29,13 @@ To build the examples inside this repository:
 ./build.sh
 ```
 
+### PartyMimic
+
+In `example_policy`, press `LB+Y` from WALK to play the selected motion; pressing `LB+Y` during playback is ignored. Press `LB+X` during playback to stop the motion and switch back to WALK. Press `B` to cycle through the [motion playlist](policy/partymimic/motions/playlist.yaml). The simulator uses the same controls.
+
+### MuJoCo simulation
+
+Run the Bumi controller in MuJoCo with a viewer or in a headless test. [Simulation setup and controls](simulation/README.md)
+
 ### Notice
 For more reference information, please go to [Bumi Document Center](https://web.noetixrobotics.com/docs/).

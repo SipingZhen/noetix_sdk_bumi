@@ -1,14 +1,10 @@
 #include "RotationTools.h"
-#include "aolion_driver.h"
-#include "lowcontroller.h"
+#include "policy_controller.h"
 #include "onnxruntime/onnxruntime_cxx_api.h"
 #include "yaml-cpp/yaml.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
-#include <cstring>
-#include <cstdlib>
-#include <csignal>
 #include <string>
 #include <vector>
 #include <memory>
@@ -22,7 +18,6 @@
 #include <sstream>
 #include <iostream>
 #include <chrono>
-#include <thread>
 #include <Eigen/Geometry>
 
 // #define DEBUG_OBS
@@ -34,48 +29,33 @@ using namespace noetix;
 // =====================================================================
 namespace
 {
-    constexpr int kNumJoints = 21;
-    constexpr double kFallGravityZ = -0.3;
-    constexpr double kDanceTiltGuard = -0.5;
-    // constexpr double kDanceTargetStep = 0.012;
-    constexpr long kLoopPeriodUs = 2000;
-    constexpr int kStandFrames = 1000;
-    constexpr auto kStatusTimeout = std::chrono::milliseconds(150);
-    constexpr double kWalkToDanceMaxCommand = 0.10;
-    // LB+Y 后继续由 WALK ONNX 控制，先归零速度并等待稳定。
-    constexpr auto kDanceSettleWait = std::chrono::milliseconds(1200);
-    constexpr auto kDanceStableDuration = std::chrono::milliseconds(500);
-    constexpr double kDanceStableJointSpeed = 0.15; // rad/s
-    constexpr double kDanceStableGyro = 0.25;       // rad/s
-    constexpr double kDanceStableTiltRad = 0.25;    // pitch/roll absolute limit
+constexpr int kNumJoints = bumi_policy::kJointCount;
+constexpr double kFallGravityZ = -0.3;
+constexpr double kDanceTiltGuard = -0.5;
+// constexpr double kDanceTargetStep = 0.012;
+constexpr int kStandFrames = 1000;
+constexpr auto kStatusTimeout = std::chrono::milliseconds(150);
+constexpr double kWalkToDanceMaxCommand = 0.10;
 
-    // O2: 退出阻尼指令参数
-    constexpr int kShutdownDampFrames = 10;
-    constexpr auto kShutdownDampInterval = std::chrono::milliseconds(20);
-} // namespace
+bumi_policy::MotorInterface *motors = nullptr;
+bumi_policy::Clock::time_point controlTime{};
 
-// =====================================================================
-//  优雅退出信号处理 (O1: 仅设置原子标志，无 IO)
-// =====================================================================
-static std::atomic<bool> g_running{true};
-static void signalHandler(int /*signum*/)
-{                                                      // ctrl + c
-    g_running.store(false, std::memory_order_release); // 异步信号安全：仅设置原子标志，不进行任何 IO
-}
-
-// =====================================================================
-//  全局状态
-// =====================================================================
-LowController *ctrl = nullptr;
-AoLionDriver aoliondriver;
-
-std::vector<std::string> jointNames{
+const std::array<std::string, kNumJoints> jointNames{
     "leg_l1_joint", "leg_r1_joint", "waist_1_joint", "leg_l2_joint",
     "leg_r2_joint", "arm_l1_joint", "arm_r1_joint", "leg_l3_joint",
     "leg_r3_joint", "arm_l2_joint", "arm_r2_joint", "leg_l4_joint",
     "leg_r4_joint", "arm_l3_joint", "arm_r3_joint", "leg_l5_joint",
     "leg_r5_joint", "arm_l4_joint", "arm_r4_joint", "leg_l6_joint",
     "leg_r6_joint"};
+
+const std::array<std::string, kNumJoints> motionJointNamesInSdkOrder{
+    "l_leg_pitch_joint", "r_leg_pitch_joint", "waist_yaw_joint",
+    "l_leg_roll_joint", "r_leg_roll_joint", "l_arm_pitch_joint",
+    "r_arm_pitch_joint", "l_leg_yaw_joint", "r_leg_yaw_joint",
+    "l_arm_roll_joint", "r_arm_roll_joint", "l_knee_pitch_joint",
+    "r_knee_pitch_joint", "l_arm_yaw_joint", "r_arm_yaw_joint",
+    "l_ankle_pitch_joint", "r_ankle_pitch_joint", "l_elbow_pitch_joint",
+    "r_elbow_pitch_joint", "l_ankle_roll_joint", "r_ankle_roll_joint"};
 
 std::string modelname;
 int64_t count;
@@ -141,34 +121,30 @@ bool g_lastWalkTargetValid = false;
 // This is a blend between two live controller outputs, not an open-loop EXITING pose.
 std::array<double, kNumJoints> g_walkResumeFromTarget{};
 bool g_walkResumeBlendActive = false;
-std::chrono::steady_clock::time_point g_walkResumeBlendStart{};
+bumi_policy::Clock::time_point g_walkResumeBlendStart{};
 constexpr double kWalkResumeBlendSeconds = 0.55;
 constexpr double kWalkResumeArmBlendSeconds = 1.50;
 
 static RobotHardwareStatus latest_hw_status{};
 static std::mutex hardware_mutex;
 static std::atomic<bool> hardware_received{false};
-static std::chrono::steady_clock::time_point last_hardware_rx{};
+static bumi_policy::Clock::time_point last_hardware_rx{};
 
-// 请求切舞后，仍由 WALK 策略持续输出，直到姿态和关节速度稳定。
+// 请求切舞后，仍由 WALK 策略持续输出，直到摇杆回中。
 static bool g_danceStartPending = false;
-static std::chrono::steady_clock::time_point g_danceRequestTime{};
-static std::chrono::steady_clock::time_point g_danceStableSince{};
-static bool g_danceStableTimerStarted = false;
 
 static void cancelDanceStartRequest(const char *reason)
 {
     if (g_danceStartPending)
         std::cout << "[DANCE] pending start cancelled: " << reason << "\n";
     g_danceStartPending = false;
-    g_danceStableTimerStarted = false;
 }
 
 static bool hardwareFresh()
 {
     std::lock_guard<std::mutex> lock(hardware_mutex);
     return hardware_received.load(std::memory_order_acquire) &&
-           (std::chrono::steady_clock::now() - last_hardware_rx < kStatusTimeout);
+           (controlTime - last_hardware_rx < kStatusTimeout);
 }
 
 static std::array<MotorState, kNumJoints> getMotorSnapshot()
@@ -222,18 +198,6 @@ std::vector<double> SplitString2Double(const std::string &str, char delimiter)
 void init()
 {
     mode_ = WorkMode::DEFAULT;
-    aoliondriver.init("/dev/input/js0", 115200);
-
-    // 注册硬件状态回调
-    ctrl->subscribe_robot_hardware_status(
-        [](const RobotHardwareStatus &status)
-        {
-            std::lock_guard<std::mutex> lock(hardware_mutex);
-            latest_hw_status = status;
-            last_hardware_rx = std::chrono::steady_clock::now();
-            hardware_received.store(true, std::memory_order_release);
-        });
-
     actuatedDofNum_ = kNumJoints;
     standDuration = kStandFrames;
     standPercent = 0.0;
@@ -292,7 +256,7 @@ bool updateStateEstimation()
     {
         std::lock_guard<std::mutex> lock(hardware_mutex);
         if (!hardware_received.load(std::memory_order_acquire) ||
-            std::chrono::steady_clock::now() - last_hardware_rx >= kStatusTimeout)
+            controlTime - last_hardware_rx >= kStatusTimeout)
             return false;
         snapshot = latest_hw_status;
     }
@@ -301,7 +265,7 @@ bool updateStateEstimation()
     // 按 jointNames 顺序读取关节状态
     for (int i = 0; i < actuatedDofNum_; ++i)
     {
-        int hwIdx = ctrl->getJointsIndex(jointNames[i]);
+        int hwIdx = motors->jointIndex(jointNames[i]);
         if (hwIdx >= 0 && hwIdx < kNumJoints)
         {
             jointPos(i) = joint_state[hwIdx].pos;
@@ -348,7 +312,7 @@ void handleDefautMode()
     std::array<MotorCmd, kNumJoints> motorcmd{};
     for (int j = 0; j < actuatedDofNum_; j++)
     {
-        int hwIdx = ctrl->getJointsIndex(jointNames[j]);
+        int hwIdx = motors->jointIndex(jointNames[j]);
         if (hwIdx >= 0 && hwIdx < kNumJoints)
         {
             motorcmd[hwIdx].pos = 0;
@@ -359,7 +323,7 @@ void handleDefautMode()
             motorcmd[hwIdx].motor_id = hwIdx;
         }
     }
-    ctrl->set_joint(motorcmd);
+    motors->send(motorcmd);
 }
 
 void handleStandMode()
@@ -378,7 +342,7 @@ void handleStandMode()
             pos_des = standStartAngles_[j] * (1.0 - standPercent) +
                       standJointAngles_[j] * standPercent;
         }
-        int hwIdx = ctrl->getJointsIndex(jointNames[j]);
+        int hwIdx = motors->jointIndex(jointNames[j]);
         if (!std::isfinite(pos_des) || hwIdx < 0 || hwIdx >= kNumJoints)
             continue;
 
@@ -389,7 +353,7 @@ void handleStandMode()
         motorcmd[hwIdx].tau = 0;
         motorcmd[hwIdx].motor_id = hwIdx;
     }
-    ctrl->set_joint(motorcmd);
+    motors->send(motorcmd);
     if (!finished)
     {
         standPercent += 1.0 / standDuration;
@@ -413,7 +377,7 @@ void handleLieMode()
             pos_des = currentJointAngles_[j] * (1.0 - standPercent) +
                       lieJointAngles_[j] * standPercent;
         }
-        int hwIdx = ctrl->getJointsIndex(jointNames[j]);
+        int hwIdx = motors->jointIndex(jointNames[j]);
         if (hwIdx >= 0 && hwIdx < kNumJoints)
         {
             motorcmd[hwIdx].pos = pos_des;
@@ -424,7 +388,7 @@ void handleLieMode()
             motorcmd[hwIdx].motor_id = hwIdx;
         }
     }
-    ctrl->set_joint(motorcmd);
+    motors->send(motorcmd);
     if (!finished)
     {
         standPercent += 1.0 / standDuration;
@@ -571,7 +535,7 @@ bool handleUserMode()
     {
         if (i >= (int)jointNames.size())
             break;
-        int hwIdx = ctrl->getJointsIndex(jointNames[i]);
+        int hwIdx = motors->jointIndex(jointNames[i]);
         scalar_t pos_des =
             actions_[i] * action_scale[i] + defaultJointAngles_(i);
 
@@ -590,7 +554,7 @@ bool handleUserMode()
 
             const double elapsed =
                 std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() -
+                    controlTime -
                     g_walkResumeBlendStart)
                     .count();
 
@@ -627,38 +591,10 @@ bool handleUserMode()
         lastActions_(i) = actions_[i];
     }
 
-    // #ifdef DEBUG_OBS
-    // 保存最近一次 WALK 电机目标，用于分析 WALK -> DANCE 切换
-    static int walkLogCounter = 0;
-
-    if (++walkLogCounter % 250 == 0)
-    {
-        std::cout << "\n========== WALK MOTOR CMD ==========\n";
-
-        for (int i = 0; i < kNumJoints; ++i)
-        {
-            int hw = ctrl->getJointsIndex(jointNames[i]);
-
-            if (hw < 0 || hw >= kNumJoints)
-                continue;
-
-            std::cout << "joint[" << i << "] "
-                      << jointNames[i]
-                      << " target=" << motorcmd[hw].pos
-                      << " measured=" << propri_.jointPos[i]
-                      << " delta="
-                      << motorcmd[hw].pos - propri_.jointPos[i]
-                      << std::endl;
-        }
-
-        std::cout << "====================================\n";
-    }
-    // #endif
-
     bool valid = true;
     for (int i = 0; i < kNumJoints; ++i)
     {
-        int hw = ctrl->getJointsIndex(jointNames[i]);
+        int hw = motors->jointIndex(jointNames[i]);
 
         if (hw < 0 || hw >= kNumJoints)
         {
@@ -670,10 +606,10 @@ bool handleUserMode()
     }
 
     g_lastWalkTargetValid = valid;
-    ctrl->set_joint(motorcmd);
+    motors->send(motorcmd);
     if (g_walkResumeBlendActive &&
         std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - g_walkResumeBlendStart)
+            controlTime - g_walkResumeBlendStart)
                 .count() >= kWalkResumeArmBlendSeconds)
     {
         g_walkResumeBlendActive = false;
@@ -696,21 +632,13 @@ namespace dance
     constexpr int REF_WINDOW = 12;
     constexpr int ROOT_POSE = 7;
     constexpr int DECIMATION = 10;
+    constexpr int MOTION_FPS = 1'000'000 / (bumi_policy::kControlPeriod.count() * DECIMATION);
     constexpr std::array<const char *, 4> INPUT_NAMES{
         "proprio", "root_quat_hist", "ref_joint_pos", "ref_root"};
     constexpr std::array<int64_t, 4> INPUT_SIZES{
         HISTORY * PROPRIO_STEP, HISTORY * QUAT_STEP, REF_WINDOW * N, REF_WINDOW * ROOT_POSE};
     std::array<double, N> kp{}, kd{}, defaults{}, scale{};
     std::array<int, N> policyToSdk{};
-    const std::array<std::string, N> motionJointNamesInSdkOrder{
-        "l_leg_pitch_joint", "r_leg_pitch_joint", "waist_yaw_joint",
-        "l_leg_roll_joint", "r_leg_roll_joint", "l_arm_pitch_joint",
-        "r_arm_pitch_joint", "l_leg_yaw_joint", "r_leg_yaw_joint",
-        "l_arm_roll_joint", "r_arm_roll_joint", "l_knee_pitch_joint",
-        "r_knee_pitch_joint", "l_arm_yaw_joint", "r_arm_yaw_joint",
-        "l_ankle_pitch_joint", "r_ankle_pitch_joint", "l_elbow_pitch_joint",
-        "r_elbow_pitch_joint", "l_ankle_roll_joint", "r_ankle_roll_joint"};
-
     struct Frame
     {
         std::array<float, N> jointPos{};
@@ -722,7 +650,14 @@ namespace dance
         }
     };
 
-    std::vector<Frame> frames;
+    struct Motion
+    {
+        std::string name;
+        std::vector<Frame> frames;
+    };
+
+    std::vector<Motion> motions;
+    size_t motionIndex = 0;
     std::unique_ptr<Ort::Session> session;
     std::array<float, HISTORY * PROPRIO_STEP> proprioHistory{};
     std::array<float, HISTORY * QUAT_STEP> rootQuatHistory{};
@@ -765,7 +700,7 @@ namespace dance
         {
             if (jointNames[i] != hardwareExpected[i])
                 return false;
-            int hw = ctrl->getJointsIndex(jointNames[i]);
+            int hw = motors->jointIndex(jointNames[i]);
             if (hw < 0 || hw >= N || seen[hw])
                 return false;
             seen[hw] = true;
@@ -773,9 +708,62 @@ namespace dance
         return true;
     }
 
-    bool load(const std::string &model, const std::string &yamlPath, const std::string &jsonPath)
+    Motion loadMotion(const std::string &directory, const std::string &name,
+                      const std::array<std::string, N> &jointOrder)
     {
-        frames.clear();
+        if (name.empty() || name.find_first_of("/\\") != std::string::npos)
+            throw std::runtime_error("expected a motion filename without an extension");
+        const std::string path = directory + name + ".json";
+        std::ifstream file(path);
+        if (!file)
+            throw std::runtime_error("cannot open " + path);
+        nlohmann::json motion;
+        file >> motion;
+        if (motion.value("fps", double(MOTION_FPS)) != MOTION_FPS)
+            throw std::runtime_error("motion must be sampled at " + std::to_string(MOTION_FPS) + " Hz");
+        if (motion.at("joint_names").get<std::array<std::string, N>>() != jointOrder)
+            throw std::runtime_error("motion joint order does not match the policy");
+
+        const auto &jointPos = motion.at("joint_pos");
+        const auto &rootPose = motion.at("root_pose");
+        if (!jointPos.is_array() || !rootPose.is_array() ||
+            jointPos.size() < 2 || jointPos.size() != rootPose.size())
+            throw std::runtime_error("motion array sizes mismatch");
+
+        Motion result{name, {}};
+        result.frames.reserve(jointPos.size());
+        for (size_t i = 0; i < jointPos.size(); ++i)
+        {
+            if (jointPos[i].size() != N || rootPose[i].size() != ROOT_POSE)
+                throw std::runtime_error("invalid motion frame " + std::to_string(i));
+            Frame frame{jointPos[i].get<std::array<float, N>>(),
+                        rootPose[i].get<std::array<float, ROOT_POSE>>()};
+            const auto finite = [](float x) { return std::isfinite(x); };
+            if (!std::all_of(frame.jointPos.begin(), frame.jointPos.end(), finite) ||
+                !std::all_of(frame.rootPose.begin(), frame.rootPose.end(), finite) ||
+                std::abs(frame.rootQuat().norm() - 1.0) > 1e-4)
+                throw std::runtime_error("invalid motion values at frame " + std::to_string(i));
+            result.frames.push_back(frame);
+        }
+        return result;
+    }
+
+    void selectMotion(size_t index)
+    {
+        if (active || phase == Phase::PLAYING)
+        {
+            std::cerr << "[DANCE] motion switch ignored while playing; stop the motion first\n";
+            return;
+        }
+        motionIndex = index;
+        frameIndex = 0;
+        std::cout << "[DANCE] selected " << motions[index].name << " ("
+                  << index + 1 << '/' << motions.size() << ")\n";
+    }
+
+    bool load(const std::string &model, const std::string &yamlPath, const std::string &motionDirectory)
+    {
+        motions.clear();
         try
         {
             const auto config = YAML::LoadFile(yamlPath);
@@ -808,34 +796,23 @@ namespace dance
                     throw std::runtime_error("invalid PartyMimic joint parameters: " + name);
             }
 
-            std::ifstream file(jsonPath);
-            if (!file)
-                throw std::runtime_error("cannot open motion JSON: " + jsonPath);
-            nlohmann::json motion;
-            file >> motion;
-            if (motion.at("joint_names").get<std::array<std::string, N>>() != names)
-                throw std::runtime_error("motion joint order does not match the policy");
-
-            const auto &jointPos = motion.at("joint_pos");
-            const auto &rootPose = motion.at("root_pose");
-            if (!jointPos.is_array() || !rootPose.is_array() ||
-                jointPos.size() < 2 || jointPos.size() != rootPose.size())
-                throw std::runtime_error("motion array sizes mismatch");
-
-            frames.reserve(jointPos.size());
-            for (size_t i = 0; i < jointPos.size(); ++i)
+            const auto playlist = YAML::LoadFile(motionDirectory + "playlist.yaml")
+                                      .as<std::vector<std::string>>();
+            for (const auto &name : playlist)
             {
-                if (jointPos[i].size() != N || rootPose[i].size() != ROOT_POSE)
-                    throw std::runtime_error("invalid motion frame " + std::to_string(i));
-                Frame frame{jointPos[i].get<std::array<float, N>>(),
-                            rootPose[i].get<std::array<float, ROOT_POSE>>()};
-                const auto finite = [](float x) { return std::isfinite(x); };
-                if (!std::all_of(frame.jointPos.begin(), frame.jointPos.end(), finite) ||
-                    !std::all_of(frame.rootPose.begin(), frame.rootPose.end(), finite) ||
-                    std::abs(frame.rootQuat().norm() - 1.0) > 1e-4)
-                    throw std::runtime_error("invalid motion values at frame " + std::to_string(i));
-                frames.push_back(frame);
+                try
+                {
+                    motions.push_back(loadMotion(motionDirectory, name, names));
+                    std::cout << "[DANCE] loaded " << name << " ("
+                              << motions.back().frames.size() << " frames)\n";
+                }
+                catch (const std::exception &e)
+                {
+                    std::cerr << "[DANCE] skipping " << name << ": " << e.what() << '\n';
+                }
             }
+            if (motions.empty())
+                throw std::runtime_error("no valid PartyMimic motions");
 
             Ort::SessionOptions options;
             options.SetInterOpNumThreads(1);
@@ -861,9 +838,9 @@ namespace dance
                 tensor.GetShape() != std::vector<int64_t>{N})
                 throw std::runtime_error("unexpected PartyMimic action output");
 
-            std::cout << "[DANCE] loaded " << frames.size()
-                      << " PartyMimic frames, model " << model << "\n";
+            std::cout << "[DANCE] loaded PartyMimic model " << model << "\n";
             ready = true;
+            selectMotion(0);
             return true;
         }
         catch (const std::exception &e)
@@ -871,7 +848,7 @@ namespace dance
             std::cerr << "[DANCE] load failed: " << e.what() << "\n";
             ready = false;
             session.reset();
-            frames.clear();
+            motions.clear();
             return false;
         }
     }
@@ -890,7 +867,7 @@ namespace dance
         {
             for (int i = 0; i < N; ++i)
                 g_walkResumeFromTarget[i] = lastTarget[i];
-            g_walkResumeBlendStart = std::chrono::steady_clock::now();
+            g_walkResumeBlendStart = controlTime;
             g_walkResumeBlendActive = true;
             std::cout << "[DANCE] enabling live WALK-target blend; arms blend over "
                       << kWalkResumeArmBlendSeconds << " s\n";
@@ -908,7 +885,6 @@ namespace dance
         ticks = 0;
         actions.fill(0.0f);
         g_danceStartPending = false;
-        g_danceStableTimerStarted = false;
 
         if (stateOk && startcontrol)
         {
@@ -945,37 +921,13 @@ namespace dance
             std::cerr << "[DANCE] start rejected: enter WALK mode first\n";
             return false;
         }
-        if (!updateStateEstimation() ||
-            propri_.projectedGravity.z() >= kDanceTiltGuard ||
-            std::abs(propri_.baseEulerXyz[0]) >= kDanceStableTiltRad ||
-            std::abs(propri_.baseEulerXyz[1]) >= kDanceStableTiltRad)
+        if (!updateStateEstimation())
         {
-            std::cerr << "[DANCE] start rejected: invalid or tilted body\n";
+            std::cerr << "[DANCE] start rejected: stale/invalid hardware state\n";
             return false;
         }
-        if (std::abs(remote_data.axes[0]) > kWalkToDanceMaxCommand ||
-            std::abs(remote_data.axes[1]) > kWalkToDanceMaxCommand)
-        {
-            std::cerr << "[DANCE] start rejected: release joystick axes\n";
-            return false;
-        }
-        for (int i = 0; i < N; ++i)
-        {
-            if (!std::isfinite(propri_.jointPos[i]) ||
-                !std::isfinite(propri_.jointVel[i]) ||
-                std::abs(propri_.jointVel[i]) > kDanceStableJointSpeed)
-            {
-                std::cerr << "[DANCE] start rejected: joint not stable, index="
-                          << i << " velocity=" << propri_.jointVel[i] << "\n";
-                return false;
-            }
-        }
-        if (frames.empty())
-        {
-            std::cerr << "[DANCE] start rejected: no motion frames\n";
-            return false;
-        }
-
+        const auto &motion = motions[motionIndex];
+        const auto &frames = motion.frames;
         motionFromWorld = yawQuat(frames.front().rootQuat()) *
                           yawQuat(propri_.robot_quat_).conjugate();
 
@@ -1009,9 +961,9 @@ namespace dance
         targetReady = false;
         phase = Phase::PLAYING;
         active = true;
+        g_walkResumeBlendActive = false;
         g_danceStartPending = false;
-        g_danceStableTimerStarted = false;
-        std::cout << "[DANCE] direct policy takeover: WALK output stops, DANCE ONNX starts\n";
+        std::cout << "[DANCE] playing " << motion.name << '\n';
         return true;
     }
 
@@ -1035,6 +987,7 @@ namespace dance
 
     void infer()
     {
+        const auto &frames = motions[motionIndex].frames;
         if (frameIndex >= frames.size() - 1)
         {
             stop("motion complete");
@@ -1106,9 +1059,7 @@ namespace dance
             if (!stateOk)
                 throw std::runtime_error("stale/invalid hardware state");
 
-            if (propri_.projectedGravity.z() >= kDanceTiltGuard ||
-                std::abs(propri_.baseEulerXyz[0]) >= 0.45 ||
-                std::abs(propri_.baseEulerXyz[1]) >= 0.45)
+            if (propri_.projectedGravity.z() >= kDanceTiltGuard)
             {
                 std::cerr << "[DANCE TILT GUARD]"
                           << " pitch=" << propri_.baseEulerXyz[1]
@@ -1128,7 +1079,7 @@ namespace dance
             for (int i = 0; i < N; ++i)
             {
                 const int j = policyToSdk[i];
-                int hw = ctrl->getJointsIndex(jointNames[j]);
+                int hw = motors->jointIndex(jointNames[j]);
                 if (hw < 0 || hw >= N)
                     throw std::runtime_error("motor mapping");
                 const double target = defaults[i] + double(actions[i]) * scale[i];
@@ -1142,7 +1093,7 @@ namespace dance
                 cmd[hw].motor_id = hw;
             }
             targetReady = true;
-            ctrl->set_joint(cmd);
+            motors->send(cmd);
             ++ticks;
         }
         catch (const std::exception &e)
@@ -1153,17 +1104,23 @@ namespace dance
             mode_ = WorkMode::DEFAULT;
             g_walkResumeBlendActive = false;
             g_danceStartPending = false;
-            g_danceStableTimerStarted = false;
             std::cerr << "[DANCE] fault: control handed to DEFAULT; no transition interpolation\n";
         }
     }
 
 } // namespace dance
 
+void requestDanceStart(const char *reason)
+{
+    g_danceStartPending = true;
+    std::cout << "[DANCE] " << reason << " (" << dance::motions[dance::motionIndex].name
+              << "). Starts when joystick axes are centered.\n";
+}
+
 // =====================================================================
 //  主处理
 // =====================================================================
-void process()
+void process(const joydata &remote)
 {
     static int keyflag[14] = {0};
     if (initfinish == 0)
@@ -1180,11 +1137,7 @@ void process()
     }
 
     Command cmd;
-    const joydata l_jdata = aoliondriver.getremotedata();
-    {
-        memcpy(remote_data.button, &l_jdata.button[0], sizeof(remote_data.button));
-        memcpy(remote_data.axes, &l_jdata.axes[0], sizeof(remote_data.axes));
-    }
+    remote_data = remote;
 
     cmd.x = remote_data.axes[1];
     cmd.y = 0;
@@ -1201,7 +1154,7 @@ void process()
             auto motor_snap = getMotorSnapshot();
             for (int i = 0; i < actuatedDofNum_; i++)
             {
-                int index = ctrl->getJointsIndex(jointNames[i]);
+                int index = motors->jointIndex(jointNames[i]);
                 if (index >= 0 && index < kNumJoints)
                     currentJointAngles_[i] = motor_snap[index].pos;
             }
@@ -1211,7 +1164,7 @@ void process()
         {
             if (dance::active)
             {
-                std::cerr << "[CONTROL] stop rejected during dance; stop DANCE with LB+Y or button 11\n";
+                std::cerr << "[CONTROL] stop rejected during dance; stop DANCE with LB+X or button 11\n";
                 keyflag[9] = 1;
             }
             else
@@ -1240,7 +1193,7 @@ void process()
                 auto motor_snap = getMotorSnapshot();
                 for (int i = 0; i < actuatedDofNum_; i++)
                 {
-                    int index = ctrl->getJointsIndex(jointNames[i]);
+                    int index = motors->jointIndex(jointNames[i]);
                     if (index >= 0 && index < kNumJoints)
                         currentJointAngles_[i] = motor_snap[index].pos;
                 }
@@ -1265,7 +1218,13 @@ void process()
     if (remote_data.button[5] == 1 && remote_data.button[2] == 1 &&
         keyflag[5] == 0)
     {
-        if (mode_ == WorkMode::STAND && !dance::active)
+        if (dance::active)
+        {
+            // PartyMimic 运行中按 LB+X：停止动作跟踪并把控制权交回 WALK。
+            dance::stop("LB+X switch to WALK");
+            keyflag[5] = 1;
+        }
+        else if (mode_ == WorkMode::STAND)
         {
             standPercent = 0;
             isChangeMode_ = true;
@@ -1310,13 +1269,22 @@ void process()
         keyflag[11] = 0;
     }
 
-    if (remote_data.button[2] == 1 && remote_data.button[6] == 1 &&
-        keyflag[6] == 0)
+    if (remote_data.button[7] == 1 && keyflag[7] == 0 &&
+        remote_data.button[2] == 0 && dance::motions.size() > 1)
     {
-        keyflag[6] = 1;
+        if (dance::active)
+            std::cerr << "[DANCE] B motion switch ignored while playing; stop the motion first\n";
+        else
+            dance::selectMotion((dance::motionIndex + 1) % dance::motions.size());
+    }
+    keyflag[7] = remote_data.button[7] == 1;
+
+    if (remote_data.button[2] == 1 && remote_data.button[6] == 1 && keyflag[6] == 0)
+    {
         if (dance::active)
         {
-            dance::stop("LB+Y remote stop");
+            // 播放期间 LB+Y 不响应；停止并回到 WALK 只使用 LB+X。
+            std::cerr << "[DANCE] LB+Y ignored while playing; use LB+X to switch to WALK\n";
         }
         else if (g_danceStartPending)
         {
@@ -1330,10 +1298,7 @@ void process()
             }
             else
             {
-                g_danceStartPending = true;
-                g_danceRequestTime = std::chrono::steady_clock::now();
-                g_danceStableTimerStarted = false;
-                std::cout << "[DANCE] LB+Y received. Keep WALK policy active; zeroing joystick and waiting for stable posture.\n";
+                requestDanceStart("LB+Y received");
             }
         }
         else
@@ -1341,17 +1306,19 @@ void process()
             std::cerr << "[DANCE] LB+Y ignored: robot must already be in WALK USERMODE\n";
         }
     }
-    else if (remote_data.button[6] == 0)
-    {
-        keyflag[6] = 0;
-    }
+    keyflag[6] = remote_data.button[6] == 1;
 
-    // 等待阶段仍然执行 WALK ONNX，绝不向电机发送空指令或 DANCE 位置插值。
     if (g_danceStartPending && !dance::active)
     {
         if (!startcontrol || mode_ != WorkMode::USERMODE)
         {
             cancelDanceStartRequest("WALK mode/control no longer active");
+        }
+        else if (std::abs(remote_data.axes[0]) <= kWalkToDanceMaxCommand &&
+                 std::abs(remote_data.axes[1]) <= kWalkToDanceMaxCommand)
+        {
+            if (!dance::start())
+                cancelDanceStartRequest("PartyMimic start failed");
         }
         else
         {
@@ -1365,61 +1332,6 @@ void process()
                 cancelDanceStartRequest("WALK state/policy failure");
                 mode_ = WorkMode::DEFAULT;
             }
-            else
-            {
-                const auto now = std::chrono::steady_clock::now();
-                const bool waitElapsed = now - g_danceRequestTime >= kDanceSettleWait;
-                bool stable = updateStateEstimation() &&
-                              propri_.projectedGravity.z() < -0.90 &&
-                              std::abs(propri_.baseEulerXyz[0]) < kDanceStableTiltRad &&
-                              std::abs(propri_.baseEulerXyz[1]) < kDanceStableTiltRad &&
-                              propri_.baseAngVel.norm() < kDanceStableGyro &&
-                              std::abs(remote_data.axes[0]) <= kWalkToDanceMaxCommand &&
-                              std::abs(remote_data.axes[1]) <= kWalkToDanceMaxCommand;
-                if (stable)
-                {
-                    for (int i = 0; i < kNumJoints; ++i)
-                    {
-                        if (!std::isfinite(propri_.jointVel[i]) ||
-                            std::abs(propri_.jointVel[i]) > kDanceStableJointSpeed)
-                        {
-                            stable = false;
-                            break;
-                        }
-                    }
-                }
-
-                if (!stable)
-                {
-                    g_danceStableTimerStarted = false;
-                }
-                else if (waitElapsed)
-                {
-                    if (!g_danceStableTimerStarted)
-                    {
-                        g_danceStableSince = now;
-                        g_danceStableTimerStarted = true;
-                        std::cout << "[DANCE] WALK posture stable; verifying hold duration...\n";
-                    }
-                    else if (now - g_danceStableSince >= kDanceStableDuration)
-                    {
-                        std::cout << "[DANCE] stable check passed. Directly handing control to DANCE ONNX.\n";
-                        if (!dance::start())
-                            cancelDanceStartRequest("DANCE start safety checks failed");
-                    }
-                }
-                static auto lastSettleLog = std::chrono::steady_clock::time_point{};
-                if (now - lastSettleLog >= std::chrono::milliseconds(500))
-                {
-                    lastSettleLog = now;
-                    std::cout << "[DANCE SETTLE] stable=" << (stable ? "yes" : "no")
-                              << " wait_elapsed=" << (waitElapsed ? "yes" : "no")
-                              << " pitch=" << propri_.baseEulerXyz[1]
-                              << " roll=" << propri_.baseEulerXyz[0]
-                              << " gravity_z=" << propri_.projectedGravity.z()
-                              << " gyro_norm=" << propri_.baseAngVel.norm() << "\n";
-                }
-            }
         }
         if (!dance::active)
             return;
@@ -1431,7 +1343,7 @@ void process()
         if (firstDanceTick)
         {
             std::cout << "\n========== DIRECT WALK -> DANCE ==========" << "\n";
-            std::cout << "WALK policy execution stops only after settle checks pass\n";
+            std::cout << "WALK hands over when both joystick axes are centered\n";
             std::cout << "No ENTERING / EXITING position interpolation\n";
             std::cout << "DANCE ONNX now owns motor commands\n";
             std::cout << "==========================================\n";
@@ -1507,17 +1419,12 @@ void onnxdatainit()
     }
 }
 
-bool getmodelparam()
+bool getmodelparam(const std::string &configPath)
 {
     try
     {
-        char buf[256];
-        getcwd(buf, sizeof(buf));
-        std::string conpath = std::string(buf);
-
         RobotCfg::ControlCfg &controlCfg = robotconfig.controlCfg;
-
-        YAML::Node acconfig = YAML::LoadFile(conpath + "/config/bumi_ac.yaml");
+        YAML::Node acconfig = YAML::LoadFile(configPath);
 
         standDuration = kStandFrames;
         standPercent = 0.0;
@@ -1564,7 +1471,7 @@ bool getmodelparam()
     }
 }
 
-bool loadModel(std::string modelpath)
+bool loadModel(const std::string &modelpath, const std::string &configPath)
 {
     try
     {
@@ -1626,7 +1533,7 @@ bool loadModel(std::string modelpath)
         }
 
         onnxdatainit();
-        if (!getmodelparam())
+        if (!getmodelparam(configPath))
             return false;
         if (actionsSize_ != kNumJoints || observationSize_ != 71 || stackSize_ != 5 ||
             robotconfig.controlCfg.decimation != 10 ||
@@ -1643,7 +1550,7 @@ bool loadModel(std::string modelpath)
         for (int i = 0; i < 21; ++i)
         {
             if ((joint_names[i] != jointNames[i] &&
-                 joint_names[i] != dance::motionJointNamesInSdkOrder[i]) ||
+                 joint_names[i] != motionJointNamesInSdkOrder[i]) ||
                 !std::isfinite(action_scale[i]) || !std::isfinite(default_joint_pos[i]) ||
                 !std::isfinite(joint_stiffness[i]) || !std::isfinite(joint_damping[i]))
                 throw std::runtime_error("WALK metadata joint order/value invalid");
@@ -1659,83 +1566,60 @@ bool loadModel(std::string modelpath)
     }
 }
 
-// =====================================================================
-//  main
-// =====================================================================
-int main()
+} // namespace
+
+namespace bumi_policy
 {
-    try
-    {
-        // 注册信号处理器（仅设置原子标志）
-        std::signal(SIGINT, signalHandler);
-        std::signal(SIGTERM, signalHandler);
+bool initialize(MotorInterface &motorInterface, const std::string &root)
+{
+    motors = &motorInterface;
+    init();
+    if (!loadModel(root + "/policy/policy.onnx", root + "/config/bumi_ac.yaml"))
+        return false;
 
-        char buf[256];
-        getcwd(buf, sizeof(buf));
-        std::string path = std::string(buf);
-        std::string ddsxml = "file://" + path + "/config/dds.xml";
-        setenv("CYCLONEDDS_URI", ddsxml.c_str(), 1);
-        printf("cur path is %s\n", path.c_str());
+    const std::string mimicPath = root + "/policy/partymimic/";
+    if (!dance::validateJointMapping() ||
+        !dance::load(mimicPath + "policy.onnx", mimicPath + "policy.yaml", mimicPath + "motions/"))
+        std::cerr << "[DANCE] PartyMimic unavailable; walking remains available\n";
+    dance::hardwareEnabled = true;
+    return true;
+}
 
-        ctrl = LowController::Instance();
-        ctrl->init();
+void receiveHardwareStatus(const RobotHardwareStatus &status, Clock::time_point timestamp)
+{
+    std::lock_guard<std::mutex> lock(hardware_mutex);
+    latest_hw_status = status;
+    last_hardware_rx = timestamp;
+    hardware_received.store(true, std::memory_order_release);
+}
 
-        init();
+void step(const joydata &remote, Clock::time_point now)
+{
+    controlTime = now;
+    process(remote);
+}
 
-        if (!loadModel(path + "/policy/policy.onnx"))
-            return 1;
+void dampMotors()
+{
+    mode_ = WorkMode::DEFAULT;
+    handleDefautMode();
+}
 
-        const std::string mimicPath = path + "/policy/partymimic/";
-        if (!dance::validateJointMapping() ||
-            !dance::load(mimicPath + "policy.onnx", mimicPath + "policy.yaml",
-                         mimicPath + "Trusting_walk_forward_003__A057.json"))
-        {
-            std::cerr << "[DANCE] PartyMimic unavailable; walking remains available\n";
-        }
+Status status()
+{
+    const auto *selected = dance::ready ? &dance::motions[dance::motionIndex] : nullptr;
+    return {mode_, dance::ready, dance::active, g_danceStartPending,
+            g_walkResumeBlendActive, dance::frameIndex, selected ? selected->frames.size() : 0,
+            selected ? selected->name.c_str() : ""};
+}
 
-        // const char *enableDance = std::getenv("DANCE_ENABLE_REAL");
-        // dance::hardwareEnabled = enableDance && std::string(enableDance) == "1";
-        // if (!dance::hardwareEnabled)
-        //     std::cerr << "[DANCE] real actuation disabled; set "
-        //                  "DANCE_ENABLE_REAL=1 only after validation\n";
-        dance::hardwareEnabled = true; // DANCE 直接启用，无需环境变量
+const std::array<std::string, kJointCount> &sdkJointNames()
+{
+    return jointNames;
+}
 
-        while (g_running.load(std::memory_order_acquire))
-        {
-            auto start_time = std::chrono::steady_clock::now();
-            try
-            {
-                process();
-            }
-            catch (const std::exception &e)
-            {
-                std::cerr << "[process] exception: " << e.what() << "\n";
-            }
-            auto end_time = std::chrono::steady_clock::now();
-            auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                               end_time - start_time)
-                               .count();
-            if (elapsed < kLoopPeriodUs)
-                std::this_thread::sleep_for(
-                    std::chrono::microseconds(kLoopPeriodUs - elapsed));
-            else
-                std::this_thread::yield();
-        }
-
-        // O2: 循环下发阻尼指令，确保电机可靠进入软停
-        std::cout << "[main] Shutdown requested. Damping motors...\n";
-        mode_ = WorkMode::DEFAULT;
-        for (int i = 0; i < kShutdownDampFrames; ++i)
-        {
-            handleDefautMode();
-            std::this_thread::sleep_for(kShutdownDampInterval);
-        }
-        std::cout << "[main] Motors damped. Exit.\n";
-    }
-    catch (const std::exception &e)
-    {
-        std::cerr << "[main] fatal: " << e.what() << "\n";
-        return 1;
-    }
-    return 0;
+const std::array<std::string, kJointCount> &modelJointNames()
+{
+    return motionJointNamesInSdkOrder;
+}
 }

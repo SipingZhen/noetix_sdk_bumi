@@ -33,6 +33,7 @@ find_package(onnxruntime REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(pybind11 REQUIRED)
+find_package(yaml-cpp REQUIRED)
 
 pybind11_add_module(highcontrol_py pybind/highcontrol_pybind.cpp)
 
@@ -77,7 +78,19 @@ include_directories(${EIGEN3_INCLUDE_DIRS})
 
 add_executable(example_high examples/cpp/example_high.cpp)
 add_executable(example_low examples/cpp/example_low.cpp)
-add_executable(example_policy examples/cpp/example_policy.cpp)
+add_library(bumi_policy STATIC examples/cpp/example_policy.cpp)
+set_target_properties(bumi_policy PROPERTIES
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES)
+target_link_libraries(bumi_policy PUBLIC Threads::Threads onnxruntime)
+if(TARGET yaml-cpp::yaml-cpp)
+        target_link_libraries(bumi_policy PUBLIC yaml-cpp::yaml-cpp)
+else()
+        target_link_libraries(bumi_policy PUBLIC yaml-cpp)
+endif()
+add_executable(example_policy examples/cpp/example_policy_main.cpp)
 add_executable(example_media examples/cpp/example_media.cpp)
 
 target_include_directories(example_high
@@ -102,9 +115,7 @@ target_link_libraries(example_low
         ${DDS_LIB_DIR}/libddscxx.so
 )
 target_link_libraries(example_policy
-        Threads::Threads
-        onnxruntime
-        yaml-cpp
+        bumi_policy
         noetix_sdk
         ${DDS_LIB_DIR}/libddsc.so
         ${DDS_LIB_DIR}/libddscxx.so
@@ -115,3 +126,5 @@ target_link_libraries(example_media
         ${DDS_LIB_DIR}/libddsc.so
         ${DDS_LIB_DIR}/libddscxx.so
 )
+
+add_subdirectory(simulation)
