@@ -132,13 +132,6 @@ std::vector<double> joint_damping;
 std::vector<double> default_joint_pos;
 std::vector<std::string> joint_names;
 
-// 提前声明 DANCE 控制增益，供 handleUserMode() 使用
-namespace dance
-{
-    extern std::array<double, kNumJoints> kp;
-    extern std::array<double, kNumJoints> kd;
-}
-
 float current_vel_limit_ = 1.5f;
 // WALK 最近一次发送给电机的目标
 std::array<double, kNumJoints> g_lastWalkTarget{};
@@ -691,42 +684,51 @@ bool handleUserMode()
 }
 
 // =====================================================================
-//  舞蹈策略
+//  PartyMimic 动作跟踪策略（沿用 DANCE 遥控入口）
 // =====================================================================
 namespace dance
 {
 
-    constexpr int N = 21;
-    constexpr int STEP = 114;
-    constexpr int HISTORY = 5;
-    constexpr int OBS = STEP * HISTORY;
+    constexpr int N = kNumJoints;
+    constexpr int PROPRIO_STEP = 3 * N + 6;
+    constexpr int QUAT_STEP = 8;
+    constexpr int HISTORY = 10;
+    constexpr int REF_WINDOW = 12;
+    constexpr int ROOT_POSE = 7;
     constexpr int DECIMATION = 10;
-    static_assert(21 + 21 + 6 + 3 + 21 + 21 + 21 == STEP,
-                  "dance STEP layout mismatch");
+    constexpr std::array<const char *, 4> INPUT_NAMES{
+        "proprio", "root_quat_hist", "ref_joint_pos", "ref_root"};
+    constexpr std::array<int64_t, 4> INPUT_SIZES{
+        HISTORY * PROPRIO_STEP, HISTORY * QUAT_STEP, REF_WINDOW * N, REF_WINDOW * ROOT_POSE};
     std::array<double, N> kp{}, kd{}, defaults{}, scale{};
-    const std::array<std::string, N> expectedDanceNames{{"l_leg_pitch_joint", "r_leg_pitch_joint", "waist_yaw_joint",
-                                                         "l_leg_roll_joint", "r_leg_roll_joint", "l_arm_pitch_joint",
-                                                         "r_arm_pitch_joint", "l_leg_yaw_joint", "r_leg_yaw_joint",
-                                                         "l_arm_roll_joint", "r_arm_roll_joint", "l_knee_pitch_joint",
-                                                         "r_knee_pitch_joint", "l_arm_yaw_joint", "r_arm_yaw_joint",
-                                                         "l_ankle_pitch_joint", "r_ankle_pitch_joint", "l_elbow_pitch_joint",
-                                                         "r_elbow_pitch_joint", "l_ankle_roll_joint", "r_ankle_roll_joint"}};
+    std::array<int, N> policyToSdk{};
+    const std::array<std::string, N> motionJointNamesInSdkOrder{
+        "l_leg_pitch_joint", "r_leg_pitch_joint", "waist_yaw_joint",
+        "l_leg_roll_joint", "r_leg_roll_joint", "l_arm_pitch_joint",
+        "r_arm_pitch_joint", "l_leg_yaw_joint", "r_leg_yaw_joint",
+        "l_arm_roll_joint", "r_arm_roll_joint", "l_knee_pitch_joint",
+        "r_knee_pitch_joint", "l_arm_yaw_joint", "r_arm_yaw_joint",
+        "l_ankle_pitch_joint", "r_ankle_pitch_joint", "l_elbow_pitch_joint",
+        "r_elbow_pitch_joint", "l_ankle_roll_joint", "r_ankle_roll_joint"};
 
     struct Frame
     {
-        std::array<double, N> pos{}, vel{};
-        Eigen::Quaterniond quat = Eigen::Quaterniond::Identity();
+        std::array<float, N> jointPos{};
+        std::array<float, ROOT_POSE> rootPose{}; // xyz, wxyz
+
+        Eigen::Quaterniond rootQuat() const
+        {
+            return {rootPose[3], rootPose[4], rootPose[5], rootPose[6]};
+        }
     };
 
     std::vector<Frame> frames;
     std::unique_ptr<Ort::Session> session;
-    std::vector<Ort::AllocatedStringPtr> inputOwners, outputOwners;
-    const char *inputName = nullptr;
-    const char *outputName = nullptr;
-    std::array<float, OBS> obs{};
+    std::array<float, HISTORY * PROPRIO_STEP> proprioHistory{};
+    std::array<float, HISTORY * QUAT_STEP> rootQuatHistory{};
     std::array<float, N> actions{};
     std::array<double, N> lastTarget{};
-    Eigen::Quaterniond initToWorld = Eigen::Quaterniond::Identity();
+    Eigen::Quaterniond motionFromWorld = Eigen::Quaterniond::Identity();
     bool ready = false, active = false;
     bool historyReady = false, targetReady = false;
     size_t frameIndex = 0;
@@ -746,14 +748,6 @@ namespace dance
         double y = std::atan2(2 * (q.w() * q.z() + q.x() * q.y()),
                               1 - 2 * (q.y() * q.y() + q.z() * q.z()));
         return Eigen::Quaterniond(Eigen::AngleAxisd(y, Eigen::Vector3d::UnitZ()));
-    }
-
-    Eigen::Quaterniond robotTorsoQuat()
-    {
-        Eigen::Quaterniond base = propri_.robot_quat_.normalized();
-        return (base * Eigen::Quaterniond(
-                           Eigen::AngleAxisd(propri_.jointPos[2], Eigen::Vector3d::UnitZ())))
-            .normalized();
     }
 
     bool validateJointMapping()
@@ -779,243 +773,96 @@ namespace dance
         return true;
     }
 
-    bool loadConfig(const std::string &yamlPath)
+    bool load(const std::string &model, const std::string &yamlPath, const std::string &jsonPath)
     {
+        frames.clear();
         try
         {
-            YAML::Node root = YAML::LoadFile(yamlPath);
-            const auto node = root["dance"];
-            if (!node)
-                throw std::runtime_error("missing dance YAML section");
+            const auto config = YAML::LoadFile(yamlPath);
+            const auto names = config["policy_joint_names"].as<std::array<std::string, N>>();
+            if (config["motion"]["joint_names"].as<std::array<std::string, N>>() != names ||
+                config["motion"]["root_body_name"].as<std::string>() != "base_link" ||
+                config["observation"]["proprio"]["proprio"]["history_steps"].as<int>() != HISTORY ||
+                config["observation"]["root_quat_hist"]["root_quat_hist"]["history_steps"].as<int>() != HISTORY)
+                throw std::runtime_error("PartyMimic configuration does not match the inference layout");
 
-            const auto names = node["joint_names"].as<std::vector<std::string>>();
-            if (names.size() != (size_t)N)
-                throw std::runtime_error("dance joint_names must have 21 entries");
+            std::array<bool, N> seen{};
             for (int i = 0; i < N; ++i)
             {
-                if (names[i] != expectedDanceNames[i])
-                    throw std::runtime_error(
-                        "dance joint order mismatch at index " + std::to_string(i) +
-                        " (got " + names[i] + ", want " + expectedDanceNames[i] + ")");
+                const auto &name = names[i];
+                const auto joint = std::find(motionJointNamesInSdkOrder.begin(), motionJointNamesInSdkOrder.end(), name);
+                if (joint == motionJointNamesInSdkOrder.end())
+                    throw std::runtime_error("unknown PartyMimic joint: " + name);
+                const auto sdkIndex = joint - motionJointNamesInSdkOrder.begin();
+                if (seen[sdkIndex])
+                    throw std::runtime_error("duplicate PartyMimic joint: " + name);
+                seen[sdkIndex] = true;
+                policyToSdk[i] = sdkIndex;
+                kp[i] = config["joint_kp"][name].as<double>();
+                kd[i] = config["joint_kd"][name].as<double>();
+                defaults[i] = config["default_joint_pos"][name].as<double>();
+                scale[i] = config["action_scale"][name].as<double>();
+                if (!std::isfinite(kp[i]) || kp[i] < 0 ||
+                    !std::isfinite(kd[i]) || kd[i] < 0 ||
+                    !std::isfinite(defaults[i]) || !std::isfinite(scale[i]) || scale[i] <= 0)
+                    throw std::runtime_error("invalid PartyMimic joint parameters: " + name);
             }
 
-            auto copy21 = [&](const char *key, std::array<double, N> &dest)
-            {
-                auto v = node[key].as<std::vector<double>>();
-                if (v.size() != (size_t)N)
-                    throw std::runtime_error(std::string(key) + " must have 21 values");
-                for (int i = 0; i < N; ++i)
-                {
-                    if (!std::isfinite(v[i]))
-                        throw std::runtime_error(std::string(key) +
-                                                 " contains nonfinite value");
-                    dest[i] = v[i];
-                }
-            };
-            copy21("joint_stiffness", kp);
-            copy21("joint_damping", kd);
-            copy21("default_joint_pos", defaults);
-            copy21("action_scale", scale);
-
-            if (node["control"]["decimation"].as<int>() != DECIMATION ||
-                std::abs(node["control"]["cycle_time"].as<double>() - 0.02) > 1e-8 ||
-                node["size"]["actions_size"].as<int>() != N ||
-                node["size"]["observations_size"].as<int>() != STEP ||
-                node["size"]["stack_size"].as<int>() != HISTORY)
-                throw std::runtime_error("dance inference dimensions or timing mismatch");
-
-            for (int i = 0; i < N; ++i)
-                if (kp[i] < 0 || kd[i] < 0 || scale[i] <= 0)
-                    throw std::runtime_error("invalid dance gains or action_scale");
-
-            if (!validateJointMapping())
-                return false;
-
-            if (!default_joint_pos.empty())
-            {
-                double max_diff = 0.0;
-                int max_idx = -1;
-                for (int i = 0; i < N && i < (int)default_joint_pos.size(); ++i)
-                {
-                    double d = std::abs(defaults[i] - default_joint_pos[i]);
-                    if (d > max_diff)
-                    {
-                        max_diff = d;
-                        max_idx = i;
-                    }
-                }
-                if (max_diff > 1e-3)
-                {
-                    std::cerr << "[DANCE] WARNING: default_joint_pos differs from "
-                                 "walk policy, max_diff="
-                              << max_diff
-                              << " at idx=" << max_idx
-                              << " (dance=" << defaults[max_idx]
-                              << ", walk=" << default_joint_pos[max_idx] << ")\n";
-                }
-            }
-
-            std::cout << "[DANCE] loaded configuration from " << yamlPath << "\n";
-            return true;
-        }
-        catch (const std::exception &e)
-        {
-            std::cerr << "[DANCE] config failed: " << e.what() << "\n";
-            return false;
-        }
-    }
-
-    bool load(const std::string &model, const std::string &jsonPath)
-    {
-        try
-        {
-            std::cerr << "[DANCE DEBUG] Opening JSON: " << jsonPath << std::endl;
-            std::ifstream f(jsonPath);
-            if (!f)
+            std::ifstream file(jsonPath);
+            if (!file)
                 throw std::runtime_error("cannot open motion JSON: " + jsonPath);
-            nlohmann::json j;
-            f >> j;
-            std::cerr << "[DANCE DEBUG] JSON parsed" << std::endl;
-            const auto &p = j.at("joint_pos");
-            const auto &v = j.at("joint_vel");
-            const auto &q = j.at("body_quat_w");
+            nlohmann::json motion;
+            file >> motion;
+            if (motion.at("joint_names").get<std::array<std::string, N>>() != names)
+                throw std::runtime_error("motion joint order does not match the policy");
 
-            if (!p.is_array() || p.empty() || p.size() != v.size() ||
-                p.size() != q.size())
+            const auto &jointPos = motion.at("joint_pos");
+            const auto &rootPose = motion.at("root_pose");
+            if (!jointPos.is_array() || !rootPose.is_array() ||
+                jointPos.size() < 2 || jointPos.size() != rootPose.size())
                 throw std::runtime_error("motion array sizes mismatch");
 
-            frames.clear();
-            std::cerr << "[DANCE DEBUG] Frame count: " << p.size() << std::endl;
-            frames.reserve(p.size());
-            for (size_t t = 0; t < p.size(); ++t)
+            frames.reserve(jointPos.size());
+            for (size_t i = 0; i < jointPos.size(); ++i)
             {
-                if (p[t].size() != (size_t)N || v[t].size() != (size_t)N ||
-                    q[t].size() != 4)
-                    throw std::runtime_error("bad motion frame " + std::to_string(t));
-                Frame fr;
-                for (int i = 0; i < N; ++i)
-                {
-                    fr.pos[i] = p[t][i].get<double>();
-                    fr.vel[i] = v[t][i].get<double>();
-                    if (!std::isfinite(fr.pos[i]) || !std::isfinite(fr.vel[i]))
-                        throw std::runtime_error("nonfinite motion joint");
-                }
-                fr.quat = Eigen::Quaterniond(q[t][0].get<double>(),
-                                             q[t][1].get<double>(),
-                                             q[t][2].get<double>(),
-                                             q[t][3].get<double>());
-                if (!std::isfinite(fr.quat.norm()) || fr.quat.norm() < 0.5)
-                    throw std::runtime_error("invalid motion quaternion");
-                fr.quat.normalize();
-                frames.push_back(fr);
-            }
-            // DANCE ONNX 加载调试
-            std::cerr << "[DANCE DEBUG] Motion frames parsed successfully" << std::endl;
-            std::cerr << "[DANCE DEBUG] ONNX model path: " << model << std::endl;
-
-            // 创建 ONNX Session 配置
-            Ort::SessionOptions opt;
-            opt.SetInterOpNumThreads(1);
-
-            // 创建 Session 前
-            std::cerr << "[DANCE DEBUG] Before ONNX Session"
-                      << std::endl;
-
-            // 创建舞蹈 ONNX Session
-            session = std::make_unique<Ort::Session>(*onnxEnvPrt_, model.c_str(), opt);
-
-            // 创建 Session 后
-            std::cerr << "[DANCE DEBUG] After ONNX Session" << std::endl;
-
-            // 检查模型输入输出数量
-            // ===== 1. 检查 ONNX 输入输出数量 =====
-            std::cerr << "[DANCE DEBUG] Before GetInputCount"
-                      << std::endl;
-
-            auto inputCount = session->GetInputCount();
-            auto outputCount = session->GetOutputCount();
-
-            std::cerr << "[DANCE DEBUG] InputCount=" << inputCount
-                      << " OutputCount=" << outputCount << std::endl;
-
-            if (inputCount != 1 || outputCount != 1)
-            {
-                throw std::runtime_error("expected one input/output");
+                if (jointPos[i].size() != N || rootPose[i].size() != ROOT_POSE)
+                    throw std::runtime_error("invalid motion frame " + std::to_string(i));
+                Frame frame{jointPos[i].get<std::array<float, N>>(),
+                            rootPose[i].get<std::array<float, ROOT_POSE>>()};
+                const auto finite = [](float x) { return std::isfinite(x); };
+                if (!std::all_of(frame.jointPos.begin(), frame.jointPos.end(), finite) ||
+                    !std::all_of(frame.rootPose.begin(), frame.rootPose.end(), finite) ||
+                    std::abs(frame.rootQuat().norm() - 1.0) > 1e-4)
+                    throw std::runtime_error("invalid motion values at frame " + std::to_string(i));
+                frames.push_back(frame);
             }
 
-            // ===== 2. 检查输入类型 =====
-            std::cerr << "[DANCE DEBUG] Before GetInputTypeInfo"
-                      << std::endl;
-            // 保留 TypeInfo 对象，防止临时对象提前析构
-            auto inputTypeInfo = session->GetInputTypeInfo(0);
-            auto outputTypeInfo = session->GetOutputTypeInfo(0);
-
-            auto in = inputTypeInfo.GetTensorTypeAndShapeInfo();
-            auto out = outputTypeInfo.GetTensorTypeAndShapeInfo();
-
-            std::cerr << "[DANCE DEBUG] OutputTypeInfo OK"
-                      << std::endl;
-
-            // ===== 4. 检查输入维度 =====
-            std::cerr << "[DANCE DEBUG] Before Input GetShape"
-                      << std::endl;
-
-            auto a = in.GetShape();
-
-            std::cerr << "[DANCE DEBUG] Input shape:";
-            for (auto x : a)
-                std::cerr << " " << x;
-            std::cerr << std::endl;
-
-            // ===== 5. 检查输出维度 =====
-            std::cerr << "[DANCE DEBUG] Before Output GetShape"
-                      << std::endl;
-
-            auto b = out.GetShape();
-
-            std::cerr << "[DANCE DEBUG] Output shape:";
-            for (auto x : b)
-                std::cerr << " " << x;
-            std::cerr << std::endl;
-            if (in.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-                out.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-                a.size() != 2 || (a[0] != 1 && a[0] != -1) || a[1] != OBS ||
-                b.size() != 2 || (b[0] != 1 && b[0] != -1) || b[1] != N)
-                throw std::runtime_error("expected float32 [1,570] -> [1,21]");
-
+            Ort::SessionOptions options;
+            options.SetInterOpNumThreads(1);
+            session = std::make_unique<Ort::Session>(*onnxEnvPrt_, model.c_str(), options);
+            if (session->GetInputCount() != INPUT_NAMES.size() || session->GetOutputCount() != 1)
+                throw std::runtime_error("expected four PartyMimic inputs and one action output");
             Ort::AllocatorWithDefaultOptions allocator;
+            for (size_t i = 0; i < INPUT_NAMES.size(); ++i)
+            {
+                const auto name = session->GetInputNameAllocated(i, allocator);
+                const auto type = session->GetInputTypeInfo(i);
+                const auto tensor = type.GetTensorTypeAndShapeInfo();
+                if (std::string(name.get()) != INPUT_NAMES[i] ||
+                    tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                    tensor.GetShape() != std::vector<int64_t>{INPUT_SIZES[i]})
+                    throw std::runtime_error(std::string("unexpected model input: ") + name.get());
+            }
+            const auto name = session->GetOutputNameAllocated(0, allocator);
+            const auto type = session->GetOutputTypeInfo(0);
+            const auto tensor = type.GetTensorTypeAndShapeInfo();
+            if (std::string(name.get()) != "action" ||
+                tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                tensor.GetShape() != std::vector<int64_t>{N})
+                throw std::runtime_error("unexpected PartyMimic action output");
 
-            inputOwners.clear();
-            outputOwners.clear();
-
-            // ===== 6. 获取输入名称 =====
-            std::cerr << "[DANCE DEBUG] Before GetInputNameAllocated"
-                      << std::endl;
-
-            inputOwners.push_back(
-                session->GetInputNameAllocated(0, allocator));
-
-            std::cerr << "[DANCE DEBUG] Input name allocated"
-                      << std::endl;
-
-            // ===== 7. 获取输出名称 =====
-            std::cerr << "[DANCE DEBUG] Before GetOutputNameAllocated"
-                      << std::endl;
-
-            outputOwners.push_back(
-                session->GetOutputNameAllocated(0, allocator));
-
-            std::cerr << "[DANCE DEBUG] Output name allocated"
-                      << std::endl;
-
-            inputName = inputOwners[0].get();
-            outputName = outputOwners[0].get();
-
-            std::cerr << "[DANCE DEBUG] InputName=" << inputName
-                      << " OutputName=" << outputName
-                      << std::endl;
             std::cout << "[DANCE] loaded " << frames.size()
-                      << " frames, model " << model << "\n";
+                      << " PartyMimic frames, model " << model << "\n";
             ready = true;
             return true;
         }
@@ -1059,7 +906,6 @@ namespace dance
         historyReady = false;
         frameIndex = 0;
         ticks = 0;
-        obs.fill(0.0f);
         actions.fill(0.0f);
         g_danceStartPending = false;
         g_danceStableTimerStarted = false;
@@ -1130,32 +976,31 @@ namespace dance
             return false;
         }
 
-        const auto torso = robotTorsoQuat();
-        initToWorld = yawQuat(torso) * yawQuat(frames[0].quat).conjugate();
+        motionFromWorld = yawQuat(frames.front().rootQuat()) *
+                          yawQuat(propri_.robot_quat_).conjugate();
 
         double maxDelta = 0.0;
         int maxDeltaJoint = -1;
         std::cout << "\n========== DIRECT WALK -> DANCE CHECK ==========\n";
         for (int i = 0; i < N; ++i)
         {
-            const double delta = frames[0].pos[i] - propri_.jointPos[i];
+            const int j = policyToSdk[i];
+            const double delta = frames.front().jointPos[i] - propri_.jointPos[j];
             if (std::abs(delta) > maxDelta)
             {
                 maxDelta = std::abs(delta);
-                maxDeltaJoint = i;
+                maxDeltaJoint = j;
             }
-            std::cout << "joint[" << i << "] " << jointNames[i]
-                      << " measured=" << propri_.jointPos[i]
-                      << " dance_frame0=" << frames[0].pos[i]
+            std::cout << "joint[" << j << "] " << jointNames[j]
+                      << " measured=" << propri_.jointPos[j]
+                      << " dance_frame0=" << frames.front().jointPos[i]
                       << " delta=" << delta << "\n";
         }
         std::cout << "[DANCE] max frame0 pose difference=" << maxDelta
                   << " rad at joint=" << maxDeltaJoint << "\n";
         std::cout << "================================================\n";
 
-        // 清空 DANCE 历史并直接进入 PLAYING；首个电机目标仍从实测姿态开始，
-        // 每控制周期受 kDanceTargetStep 限幅，不再运行 ENTERING 插值阶段。
-        obs.fill(0.0f);
+        // 首次推理用当前观测填满 PartyMimic 历史。
         actions.fill(0.0f);
         lastTarget.fill(0.0);
         frameIndex = 0;
@@ -1170,56 +1015,73 @@ namespace dance
         return true;
     }
 
+    template <size_t Step>
+    void appendHistory(std::array<float, Step * HISTORY> &history,
+                       const std::array<float, Step> &sample)
+    {
+        if (!std::all_of(sample.begin(), sample.end(), [](float x) { return std::isfinite(x); }))
+            throw std::runtime_error("nonfinite PartyMimic observation");
+        if (!historyReady)
+        {
+            for (int h = 0; h < HISTORY; ++h)
+                std::copy(sample.begin(), sample.end(), history.begin() + h * Step);
+        }
+        else
+        {
+            std::rotate(history.begin(), history.begin() + Step, history.end());
+            std::copy(sample.begin(), sample.end(), history.end() - Step);
+        }
+    }
+
     void infer()
     {
-        if (frameIndex >= frames.size())
+        if (frameIndex >= frames.size() - 1)
         {
             stop("motion complete");
             return;
         }
-        const Frame &f = frames[frameIndex];
-
-        std::array<float, STEP> step{};
-        Eigen::Quaterniond torso = robotTorsoQuat();
-        Eigen::Quaterniond delta =
-            (torso.conjugate() * initToWorld * f.quat).normalized();
-        Eigen::Matrix3d R = delta.toRotationMatrix();
-
+        std::array<float, PROPRIO_STEP> proprio{};
         for (int i = 0; i < N; ++i)
         {
-            step[0 + i] = float(f.pos[i]);
-            step[21 + i] = float(f.vel[i]);
-            step[51 + i] = float(propri_.jointPos[i] - defaults[i]);
-            step[72 + i] = float(propri_.jointVel[i]);
-            step[93 + i] = actions[i];
+            const int j = policyToSdk[i];
+            proprio[i] = float(propri_.jointPos[j] - defaults[i]);
+            proprio[N + i] = float(propri_.jointVel[j]);
+            proprio[2 * N + 6 + i] = actions[i];
         }
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 2; ++c)
-                step[42 + r * 2 + c] = float(R(r, c));
         for (int i = 0; i < 3; ++i)
-            step[48 + i] = float(propri_.baseAngVel[i]);
-
-        if (!historyReady)
         {
-            for (int h = 0; h < HISTORY; ++h)
-                std::copy(step.begin(), step.end(), obs.begin() + h * STEP);
-            historyReady = true;
-        }
-        else
-        {
-            std::memmove(obs.data(), obs.data() + STEP, (OBS - STEP) * sizeof(float));
-            std::copy(step.begin(), step.end(), obs.end() - STEP);
+            proprio[2 * N + i] = float(propri_.baseAngVel[i]);
+            proprio[2 * N + 3 + i] = float(propri_.projectedGravity[i]);
         }
 
-        for (float x : obs)
-            if (!std::isfinite(x))
-                throw std::runtime_error("nonfinite observation");
+        const auto robotQuat = (motionFromWorld * propri_.robot_quat_).normalized();
+        const auto &rootPose = frames[frameIndex].rootPose;
+        const std::array<float, QUAT_STEP> quats{
+            float(robotQuat.w()), float(robotQuat.x()), float(robotQuat.y()), float(robotQuat.z()),
+            rootPose[3], rootPose[4], rootPose[5], rootPose[6]};
+        appendHistory(proprioHistory, proprio);
+        appendHistory(rootQuatHistory, quats);
+        historyReady = true;
 
-        std::array<int64_t, 2> shape{{1, OBS}};
-        auto input = Ort::Value::CreateTensor<float>(
-            memoryInfo, obs.data(), OBS, shape.data(), 2);
-        auto output = session->Run(Ort::RunOptions{nullptr},
-                                   &inputName, &input, 1, &outputName, 1);
+        // The ONNX computes 10 future goals from frames t through t+11.
+        std::array<float, REF_WINDOW * N> refJointPos{};
+        std::array<float, REF_WINDOW * ROOT_POSE> refRoot{};
+        for (size_t k = 0; k < REF_WINDOW; ++k)
+        {
+            const auto &frame = frames[std::min(frameIndex + k, frames.size() - 1)];
+            std::copy(frame.jointPos.begin(), frame.jointPos.end(), refJointPos.begin() + k * N);
+            std::copy(frame.rootPose.begin(), frame.rootPose.end(), refRoot.begin() + k * ROOT_POSE);
+        }
+        auto tensor = [](auto &data)
+        {
+            const int64_t size = data.size();
+            return Ort::Value::CreateTensor<float>(memoryInfo, data.data(), data.size(), &size, 1);
+        };
+        const std::array<Ort::Value, INPUT_NAMES.size()> inputs{
+            tensor(proprioHistory), tensor(rootQuatHistory), tensor(refJointPos), tensor(refRoot)};
+        const char *outputName = "action";
+        auto output = session->Run(Ort::RunOptions{nullptr}, INPUT_NAMES.data(),
+                                   inputs.data(), inputs.size(), &outputName, 1);
 
         if (output.size() != 1 || !output[0].IsTensor() ||
             output[0].GetTensorTypeAndShapeInfo().GetElementCount() != (size_t)N)
@@ -1265,19 +1127,12 @@ namespace dance
             std::array<MotorCmd, N> cmd{};
             for (int i = 0; i < N; ++i)
             {
-                int hw = ctrl->getJointsIndex(jointNames[i]);
+                const int j = policyToSdk[i];
+                int hw = ctrl->getJointsIndex(jointNames[j]);
                 if (hw < 0 || hw >= N)
                     throw std::runtime_error("motor mapping");
-                // double target = defaults[i] + double(actions[i]) * scale[i]; // 单周期限幅常量 0.012
-                // if (!targetReady)
-                //     lastTarget[i] = propri_.jointPos[i];
-                // target = std::max(lastTarget[i] - kDanceTargetStep,
-                //                   std::min(lastTarget[i] + kDanceTargetStep, target));
-                // lastTarget[i] = target;
-                double target = defaults[i] + double(actions[i]) * scale[i];
-                if (!targetReady)
-                    lastTarget[i] = propri_.jointPos[i];
-                lastTarget[i] = target;
+                const double target = defaults[i] + double(actions[i]) * scale[i];
+                lastTarget[j] = target;
 
                 cmd[hw].pos = target;
                 cmd[hw].vel = 0;
@@ -1471,7 +1326,7 @@ void process()
         {
             if (!dance::ready || !dance::hardwareEnabled)
             {
-                std::cerr << "[DANCE] request rejected: model/config not ready or DANCE_ENABLE_REAL!=1\n";
+                std::cerr << "[DANCE] request rejected: PartyMimic is unavailable\n";
             }
             else
             {
@@ -1788,7 +1643,7 @@ bool loadModel(std::string modelpath)
         for (int i = 0; i < 21; ++i)
         {
             if ((joint_names[i] != jointNames[i] &&
-                 joint_names[i] != dance::expectedDanceNames[i]) ||
+                 joint_names[i] != dance::motionJointNamesInSdkOrder[i]) ||
                 !std::isfinite(action_scale[i]) || !std::isfinite(default_joint_pos[i]) ||
                 !std::isfinite(joint_stiffness[i]) || !std::isfinite(joint_damping[i]))
                 throw std::runtime_error("WALK metadata joint order/value invalid");
@@ -1830,14 +1685,12 @@ int main()
         if (!loadModel(path + "/policy/policy.onnx"))
             return 1;
 
-        if (dance::loadConfig(path + "/config/bumi_ac.yaml"))
+        const std::string mimicPath = path + "/policy/partymimic/";
+        if (!dance::validateJointMapping() ||
+            !dance::load(mimicPath + "policy.onnx", mimicPath + "policy.yaml",
+                         mimicPath + "Trusting_walk_forward_003__A057.json"))
         {
-            dance::load(path + "/policy/policy_dance.onnx",
-                        path + "/policy/example_mimic_dance.json");
-        }
-        else
-        {
-            std::cerr << "[DANCE] dance unavailable; walking remains available\n";
+            std::cerr << "[DANCE] PartyMimic unavailable; walking remains available\n";
         }
 
         // const char *enableDance = std::getenv("DANCE_ENABLE_REAL");
