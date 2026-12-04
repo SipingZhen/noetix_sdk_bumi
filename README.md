@@ -31,7 +31,9 @@ To build the examples inside this repository:
 
 ### PartyMimic
 
-In `example_policy`, press `LB+Y` from WALK to play the selected motion; pressing `LB+Y` during playback is ignored. Press `LB+X` during playback to stop the motion and switch back to WALK. Press `B` to cycle through the [motion playlist](policy/partymimic/motions/playlist.yaml). The simulator uses the same controls.
+In WALK, tap `B` to cycle through the motions and `A` to cycle through the PartyMimic policies. Press `LB+Y` to play the current motion with the selected policy, or `LB+X` during playback to return to WALK. The simulator uses the same controls. [Motion playlist](policy/partymimic/motions/playlist.yaml)
+
+List the ONNX files under `policies` in the order they should cycle. Paths are relative to `policy/partymimic/`. The controller loads the listed models at startup, skips files it cannot load or validate, and selects the first usable model. All models share `policy.yaml`. With an empty list, WALK and motion selection are available. [Policy configuration](policy/partymimic/config.yaml)
 
 ### MuJoCo simulation
 

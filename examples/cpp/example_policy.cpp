@@ -9,6 +9,7 @@
 #include <vector>
 #include <memory>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <atomic>
@@ -35,6 +36,8 @@ constexpr double kFallGravityZ = -0.3;
 constexpr int kStandFrames = 1000;
 constexpr auto kStatusTimeout = std::chrono::milliseconds(150);
 constexpr double kWalkToDanceMaxCommand = 0.10;
+constexpr int kButtonA = 8;
+constexpr int kButtonB = 7;
 
 bumi_policy::MotorInterface *motors = nullptr;
 bumi_policy::Clock::time_point controlTime{};
@@ -655,9 +658,16 @@ namespace dance
         std::vector<Frame> frames;
     };
 
+    struct Policy
+    {
+        std::string model;
+        std::unique_ptr<Ort::Session> session;
+    };
+
     std::vector<Motion> motions;
+    std::vector<Policy> policies;
     size_t motionIndex = 0;
-    std::unique_ptr<Ort::Session> session;
+    size_t policyIndex = 0;
     std::array<float, HISTORY * PROPRIO_STEP> proprioHistory{};
     std::array<float, HISTORY * QUAT_STEP> rootQuatHistory{};
     std::array<float, N> actions{};
@@ -760,12 +770,47 @@ namespace dance
                   << index + 1 << '/' << motions.size() << ")\n";
     }
 
-    bool load(const std::string &model, const std::string &yamlPath, const std::string &motionDirectory)
+    void selectPolicy(size_t index)
     {
+        policyIndex = index;
+        std::cout << "[DANCE] selected policy " << policies[index].model << " ("
+                  << index + 1 << '/' << policies.size() << ")\n";
+    }
+
+    std::unique_ptr<Ort::Session> loadPolicy(const std::string &model, const Ort::SessionOptions &options)
+    {
+        auto session = std::make_unique<Ort::Session>(*onnxEnvPrt_, model.c_str(), options);
+        if (session->GetInputCount() != INPUT_NAMES.size() || session->GetOutputCount() != 1)
+            throw std::runtime_error("expected four PartyMimic inputs and one action output");
+        Ort::AllocatorWithDefaultOptions allocator;
+        for (size_t i = 0; i < INPUT_NAMES.size(); ++i)
+        {
+            const auto name = session->GetInputNameAllocated(i, allocator);
+            const auto type = session->GetInputTypeInfo(i);
+            const auto tensor = type.GetTensorTypeAndShapeInfo();
+            if (std::string(name.get()) != INPUT_NAMES[i] ||
+                tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                tensor.GetShape() != std::vector<int64_t>{INPUT_SIZES[i]})
+                throw std::runtime_error(std::string("unexpected model input: ") + name.get());
+        }
+        const auto name = session->GetOutputNameAllocated(0, allocator);
+        const auto type = session->GetOutputTypeInfo(0);
+        const auto tensor = type.GetTensorTypeAndShapeInfo();
+        if (std::string(name.get()) != "action" ||
+            tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            tensor.GetShape() != std::vector<int64_t>{N})
+            throw std::runtime_error("unexpected PartyMimic action output");
+        return session;
+    }
+
+    bool load(const std::string &directory)
+    {
+        ready = false;
         motions.clear();
+        policies.clear();
         try
         {
-            const auto config = YAML::LoadFile(yamlPath);
+            const auto config = YAML::LoadFile(directory + "policy.yaml");
             const auto names = config["policy_joint_names"].as<std::array<std::string, N>>();
             if (config["motion"]["joint_names"].as<std::array<std::string, N>>() != names ||
                 config["motion"]["root_body_name"].as<std::string>() != "base_link" ||
@@ -795,6 +840,7 @@ namespace dance
                     throw std::runtime_error("invalid PartyMimic joint parameters: " + name);
             }
 
+            const std::string motionDirectory = directory + "motions/";
             const auto playlist = YAML::LoadFile(motionDirectory + "playlist.yaml")
                                       .as<std::vector<std::string>>();
             for (const auto &name : playlist)
@@ -812,42 +858,45 @@ namespace dance
             }
             if (motions.empty())
                 throw std::runtime_error("no valid PartyMimic motions");
+            selectMotion(0);
+
+            const std::string listPath = directory + "config.yaml";
+            const auto models = std::filesystem::exists(listPath)
+                                     ? YAML::LoadFile(listPath)["policies"].as<std::vector<std::string>>()
+                                     : std::vector<std::string>{"policy.onnx"};
+            if (models.empty())
+            {
+                std::cout << "[DANCE] no PartyMimic policies configured\n";
+                return false;
+            }
 
             Ort::SessionOptions options;
+            // 每个策略都在启动时预加载，避免为待选策略创建各自的推理线程池。
+            options.SetIntraOpNumThreads(1);
             options.SetInterOpNumThreads(1);
-            session = std::make_unique<Ort::Session>(*onnxEnvPrt_, model.c_str(), options);
-            if (session->GetInputCount() != INPUT_NAMES.size() || session->GetOutputCount() != 1)
-                throw std::runtime_error("expected four PartyMimic inputs and one action output");
-            Ort::AllocatorWithDefaultOptions allocator;
-            for (size_t i = 0; i < INPUT_NAMES.size(); ++i)
+            for (const auto &model : models)
             {
-                const auto name = session->GetInputNameAllocated(i, allocator);
-                const auto type = session->GetInputTypeInfo(i);
-                const auto tensor = type.GetTensorTypeAndShapeInfo();
-                if (std::string(name.get()) != INPUT_NAMES[i] ||
-                    tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-                    tensor.GetShape() != std::vector<int64_t>{INPUT_SIZES[i]})
-                    throw std::runtime_error(std::string("unexpected model input: ") + name.get());
+                try
+                {
+                    policies.push_back({model, loadPolicy(directory + model, options)});
+                    std::cout << "[DANCE] loaded PartyMimic model " << model << '\n';
+                }
+                catch (const std::exception &e)
+                {
+                    std::cerr << "[DANCE] skipping policy " << model << ": " << e.what() << '\n';
+                }
             }
-            const auto name = session->GetOutputNameAllocated(0, allocator);
-            const auto type = session->GetOutputTypeInfo(0);
-            const auto tensor = type.GetTensorTypeAndShapeInfo();
-            if (std::string(name.get()) != "action" ||
-                tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-                tensor.GetShape() != std::vector<int64_t>{N})
-                throw std::runtime_error("unexpected PartyMimic action output");
+            if (policies.empty())
+                throw std::runtime_error("no valid PartyMimic policies");
 
-            std::cout << "[DANCE] loaded PartyMimic model " << model << "\n";
+            selectPolicy(0);
             ready = true;
-            selectMotion(0);
             return true;
         }
         catch (const std::exception &e)
         {
             std::cerr << "[DANCE] load failed: " << e.what() << "\n";
-            ready = false;
-            session.reset();
-            motions.clear();
+            policies.clear();
             return false;
         }
     }
@@ -962,7 +1011,7 @@ namespace dance
         active = true;
         g_walkResumeBlendActive = false;
         g_danceStartPending = false;
-        std::cout << "[DANCE] playing " << motion.name << '\n';
+        std::cout << "[DANCE] playing " << motion.name << " with " << policies[policyIndex].model << '\n';
         return true;
     }
 
@@ -1032,8 +1081,9 @@ namespace dance
         const std::array<Ort::Value, INPUT_NAMES.size()> inputs{
             tensor(proprioHistory), tensor(rootQuatHistory), tensor(refJointPos), tensor(refRoot)};
         const char *outputName = "action";
-        auto output = session->Run(Ort::RunOptions{nullptr}, INPUT_NAMES.data(),
-                                   inputs.data(), inputs.size(), &outputName, 1);
+        auto &session = *policies[policyIndex].session;
+        auto output = session.Run(Ort::RunOptions{nullptr}, INPUT_NAMES.data(),
+                                  inputs.data(), inputs.size(), &outputName, 1);
 
         if (output.size() != 1 || !output[0].IsTensor() ||
             output[0].GetTensorTypeAndShapeInfo().GetElementCount() != (size_t)N)
@@ -1134,6 +1184,16 @@ void process(const joydata &remote)
     cmd.x = remote_data.axes[1];
     cmd.y = 0;
     cmd.yaw = remote_data.axes[0];
+
+    if (mode_ == WorkMode::USERMODE && startcontrol && !dance::active && remote_data.button[2] == 0)
+    {
+        if (remote_data.button[kButtonA] == 1 && keyflag[kButtonA] == 0 && dance::policies.size() > 1)
+            dance::selectPolicy((dance::policyIndex + 1) % dance::policies.size());
+        if (remote_data.button[kButtonB] == 1 && keyflag[kButtonB] == 0 && dance::motions.size() > 1)
+            dance::selectMotion((dance::motionIndex + 1) % dance::motions.size());
+    }
+    keyflag[kButtonA] = remote_data.button[kButtonA] == 1;
+    keyflag[kButtonB] = remote_data.button[kButtonB] == 1;
 
     if (remote_data.button[9] == 1 && keyflag[9] == 0)
     {
@@ -1260,16 +1320,6 @@ void process(const joydata &remote)
     {
         keyflag[11] = 0;
     }
-
-    if (remote_data.button[7] == 1 && keyflag[7] == 0 &&
-        remote_data.button[2] == 0 && dance::motions.size() > 1)
-    {
-        if (dance::active)
-            std::cerr << "[DANCE] B motion switch ignored while playing; stop the motion first\n";
-        else
-            dance::selectMotion((dance::motionIndex + 1) % dance::motions.size());
-    }
-    keyflag[7] = remote_data.button[7] == 1;
 
     if (remote_data.button[2] == 1 && remote_data.button[6] == 1 && keyflag[6] == 0)
     {
@@ -1570,8 +1620,7 @@ bool initialize(MotorInterface &motorInterface, const std::string &root)
         return false;
 
     const std::string mimicPath = root + "/policy/partymimic/";
-    if (!dance::validateJointMapping() ||
-        !dance::load(mimicPath + "policy.onnx", mimicPath + "policy.yaml", mimicPath + "motions/"))
+    if (!dance::validateJointMapping() || !dance::load(mimicPath))
         std::cerr << "[DANCE] PartyMimic unavailable; walking remains available\n";
     dance::hardwareEnabled = true;
     return true;
@@ -1599,7 +1648,7 @@ void dampMotors()
 
 Status status()
 {
-    const auto *selected = dance::ready ? &dance::motions[dance::motionIndex] : nullptr;
+    const auto *selected = dance::motions.empty() ? nullptr : &dance::motions[dance::motionIndex];
     return {mode_, dance::ready, dance::active, g_danceStartPending,
             g_walkResumeBlendActive, dance::frameIndex, selected ? selected->frames.size() : 0,
             selected ? selected->name.c_str() : ""};

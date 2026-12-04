@@ -1,0 +1,5 @@
+# List ONNX paths relative to this directory, in A-button cycle order.
+# All models must use the joint and observation settings in policy.yaml.
+policies:
+  - policy18.onnx
+  - policy50.onnx

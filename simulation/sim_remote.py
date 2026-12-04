@@ -6,7 +6,7 @@ import struct
 import time
 
 
-DEFAULT_BUTTON_MAP = {2: 4, 5: 2, 6: 3, 7: 1, 9: 7, 10: 6, 11: 9}
+DEFAULT_BUTTON_MAP = {2: 4, 5: 2, 6: 3, 7: 1, 8: 0, 9: 7, 10: 6, 11: 9}
 EVENT = struct.Struct("=IhBB")
 DISCONNECT_ERRORS = {errno.ENODEV, errno.ENXIO, errno.EIO}
 
@@ -18,7 +18,7 @@ def button_binding(value):
         if logical in DEFAULT_BUTTON_MAP and physical < 256:
             return logical, physical
     raise ValueError(f"invalid button map {value!r}; expected LOGICAL=PHYSICAL "
-                     "(logical: 2,5,6,7,9,10,11; physical: 0..255)")
+                     "(logical: 2,5,6,7,8,9,10,11; physical: 0..255)")
 
 
 class LinuxJoystick:
